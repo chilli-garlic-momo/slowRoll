@@ -6,7 +6,7 @@ Slowroll ramps a feature flag through a percentage segment step by step, checks 
 
 ## Why this exists
 
-Release Pipelines for open-source Flagsmith. At the time of writing, Flagsmith's own Release Pipelines is a closed beta whose code lives in a private enterprise package, and the open-source edition has no audit log and no change requests. Slowroll is a small independent controller that covers the progressive-rollout part using only Flagsmith's admin API and GitHub. It is not affiliated with Flagsmith.
+Progressive rollouts for self-hosted, open-source Flagsmith. Flagsmith's own Release Pipelines is in closed beta according to its documentation. Slowroll is a small independent controller that covers the progressive-rollout part using only Flagsmith's Admin API and GitHub, so you can run it against a self-hosted instance today. It is not affiliated with Flagsmith.
 
 | Need | How Slowroll does it |
 |---|---|
