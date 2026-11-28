@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import os
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -152,18 +153,18 @@ def test_chat_retries_rate_limits_and_honours_retry_after():
 
 
 def test_chat_gives_up_with_the_status_and_a_snippet_on_a_client_error():
-    with pytest.raises(SystemExit, match="HTTP 401: bad key"):
+    with pytest.raises(agent_demo.ModelApiError, match="HTTP 401: bad key"):
         agent_demo.chat("http://x/v1", "k", "m", [], [], sleep=lambda s: None, post=lambda *a, **kw: Reply(401, text="bad key"))
 
 
 def test_chat_gives_up_after_the_retry_budget():
     replies = [Reply(429)] * 4
-    with pytest.raises(SystemExit, match="HTTP 429"):
+    with pytest.raises(agent_demo.ModelApiError, match="HTTP 429"):
         agent_demo.chat("http://x/v1", "k", "m", [], [], sleep=lambda s: None, post=lambda *a, **kw: replies.pop(0))
 
 
 def test_chat_reports_a_reply_without_choices():
-    with pytest.raises(SystemExit, match="unexpected reply"):
+    with pytest.raises(agent_demo.ModelApiError, match="unexpected reply"):
         agent_demo.chat("http://x/v1", "k", "m", [], [], post=lambda *a, **kw: Reply(200, {"oops": 1}, text="{oops}"))
 
 
@@ -279,3 +280,101 @@ def test_main_writes_a_transcript(monkeypatch, tmp_path, fake_server, capsys):
     text = log.read_text()
     assert "some-model" in text and "agent calls rollout_status" in text and "sk-test" not in text
     assert "still has to merge the pull request" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "given",
+    [
+        "https://api.groq.com/openai/v1",
+        "https://api.groq.com/openai/v1/",
+        "https://api.groq.com/openai/v1/chat/completions",
+        "  https://api.groq.com/openai/v1/chat/completions/  ",
+    ],
+)
+def test_base_url_may_be_the_api_base_or_the_full_endpoint(given):
+    assert agent_demo.normalize_base_url(given) == "https://api.groq.com/openai/v1"
+
+
+def test_chat_never_doubles_the_endpoint_path():
+    seen = []
+
+    def post(url, **kw):
+        seen.append(url)
+        return Reply(200, {"choices": [{"message": {"content": "hi"}}]})
+
+    agent_demo.chat("https://api.groq.com/openai/v1/chat/completions", "k", "m", [], [], post=post)
+    agent_demo.chat("https://api.groq.com/openai/v1", "k", "m", [], [], post=post)
+    assert seen == ["https://api.groq.com/openai/v1/chat/completions"] * 2
+
+
+def test_chat_retries_a_malformed_tool_call_but_not_other_client_errors():
+    replies = [Reply(400, text='{"error":{"code":"tool_use_failed","failed_generation":"<bad>"}}'), Reply(200, {"choices": [{"message": {"content": "ok"}}]})]
+    sleeps = []
+    assert agent_demo.chat("http://x/v1", "k", "m", [], [], sleep=sleeps.append, post=lambda *a, **kw: replies.pop(0)) == {"content": "ok"}
+    assert sleeps == [3]
+    with pytest.raises(agent_demo.ModelApiError, match="HTTP 400: nope"):
+        agent_demo.chat("http://x/v1", "k", "m", [], [], sleep=lambda s: None, post=lambda *a, **kw: Reply(400, text="nope"))
+
+
+def test_chat_retries_connection_errors_then_names_the_endpoint():
+    import requests
+
+    calls = []
+
+    def post(url, **kw):
+        calls.append(url)
+        raise requests.ConnectionError("boom")
+
+    with pytest.raises(agent_demo.ModelApiError, match="could not reach the model API at http://x/v1/chat/completions: ConnectionError"):
+        agent_demo.chat("http://x/v1", "k", "m", [], [], sleep=lambda s: None, post=post)
+    assert len(calls) == 4
+
+
+def test_a_model_api_failure_leaves_the_mcp_session_and_raises_a_clean_error(monkeypatch, fake_server):
+    def broken(*a, **kw):
+        raise agent_demo.ModelApiError("HTTP 404: unknown url")
+
+    monkeypatch.setattr(agent_demo, "chat", broken)
+    llm = FakeLlm([])
+    try:
+        # pytest.raises(ModelApiError) only passes if this is not wrapped in an ExceptionGroup
+        with pytest.raises(agent_demo.ModelApiError, match="HTTP 404: unknown url"):
+            run(fake_server, llm)
+    finally:
+        llm.close()
+
+
+def test_mcp_demo_plans_and_checks_the_rollout_file_it_is_given(tmp_path, fake_server):
+    import subprocess
+
+    (tmp_path / "rollout.local.yml").write_text("flag: local_flag\nenvironment: localkey\n")
+    script = Path(__file__).resolve().parents[1] / "scripts" / "mcp_demo.py"
+    env = {**os.environ, "ROLLOUT_FILE": "rollout.local.yml"}
+    out = subprocess.run([sys.executable, str(script), *fake_server], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+    assert "opened pull request for local_flag" in out.stdout
+    assert "status of rollout.local.yml: idle" in out.stdout
+    assert "YY7jkBc7fLLpnqhyfUbwXb" not in out.stdout
+
+
+def test_mcp_demo_names_the_missing_file(tmp_path):
+    import subprocess
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "mcp_demo.py"
+    out = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env={**os.environ, "ROLLOUT_FILE": "nope.yml"}, capture_output=True, text=True, timeout=60)
+    assert out.returncode != 0 and "nope.yml not found" in out.stderr
+
+
+def test_main_prints_a_one_line_error_and_exits_1_when_the_model_api_fails(monkeypatch, tmp_path, capsys):
+    async def failing(*a, **kw):
+        raise agent_demo.ModelApiError("HTTP 404: unknown url")
+
+    cfg = tmp_path / "rollout.local.yml"
+    cfg.write_text("flag: new_checkout\n")
+    monkeypatch.setattr(agent_demo, "run_agent", failing)
+    monkeypatch.setenv("LLM_BASE_URL", "http://x/v1")
+    monkeypatch.setenv("LLM_API_KEY", "sk-test")
+    monkeypatch.setenv("LLM_MODEL", "m")
+    assert agent_demo.main(["--config", str(cfg)]) == 1
+    captured = capsys.readouterr()
+    assert "error: HTTP 404: unknown url" in captured.err and "Traceback" not in captured.err

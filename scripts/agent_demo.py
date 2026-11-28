@@ -81,6 +81,17 @@ def openai_tools(mcp_tools: list[Any]) -> list[dict[str, Any]]:
     ]
 
 
+class ModelApiError(Exception):
+    """The model API could not be used. Not SystemExit: that would surface as an ExceptionGroup traceback."""
+
+
+def normalize_base_url(url: str) -> str:
+    """Accept the API base (.../v1) or the full endpoint (.../v1/chat/completions); both are easy to paste."""
+    url = url.strip().rstrip("/")
+    suffix = "/chat/completions"
+    return url[: -len(suffix)] if url.endswith(suffix) else url
+
+
 def chat(
     base_url: str,
     api_key: str,
@@ -90,15 +101,28 @@ def chat(
     sleep: Callable[[float], None] = time.sleep,
     post: Callable[..., Any] = requests.post,
 ) -> dict[str, Any]:
-    """One chat-completions call. Free tiers rate-limit hard, so retry 429 and 5xx with a short backoff."""
+    """One chat-completions call.
+
+    Free tiers rate-limit hard and small models sometimes emit a malformed tool call (Groq answers 400 with
+    `failed_generation` and its docs say to retry), so retry those, 5xx and connection errors with a short backoff.
+    """
+    endpoint = normalize_base_url(base_url) + "/chat/completions"
     for attempt in range(len(RETRY_WAITS) + 1):
-        resp = post(
-            base_url.rstrip("/") + "/chat/completions",
-            headers={"Authorization": f"Bearer {api_key}"},
-            json={"model": model, "messages": messages, "tools": tools, "temperature": 0},
-            timeout=120,
-        )
-        if resp.status_code in RETRY_STATUSES and attempt < len(RETRY_WAITS):
+        last = attempt == len(RETRY_WAITS)
+        try:
+            resp = post(
+                endpoint,
+                headers={"Authorization": f"Bearer {api_key}"},
+                json={"model": model, "messages": messages, "tools": tools, "temperature": 0},
+                timeout=120,
+            )
+        except requests.RequestException as e:
+            if last:
+                raise ModelApiError(f"could not reach the model API at {endpoint}: {type(e).__name__}") from None
+            sleep(RETRY_WAITS[attempt])
+            continue
+        retryable = resp.status_code in RETRY_STATUSES or (resp.status_code == 400 and "failed_generation" in (resp.text or ""))
+        if retryable and not last:
             wait = RETRY_WAITS[attempt]
             retry_after = getattr(resp, "headers", {}).get("Retry-After", "")
             if str(retry_after).isdigit():
@@ -106,12 +130,12 @@ def chat(
             sleep(wait)
             continue
         if resp.status_code >= 400:
-            raise SystemExit(f"the model API answered HTTP {resp.status_code}: {resp.text[:300]}")
+            raise ModelApiError(f"the model API answered HTTP {resp.status_code}: {(resp.text or '')[:300]} (POST {endpoint})")
         try:
             return resp.json()["choices"][0]["message"]
-        except (KeyError, IndexError, ValueError):
-            raise SystemExit(f"unexpected reply from the model API: {resp.text[:300]}") from None
-    raise SystemExit("unreachable")
+        except (KeyError, IndexError, ValueError, TypeError):
+            raise ModelApiError(f"unexpected reply from the model API: {(resp.text or '')[:300]}") from None
+    raise ModelApiError("unreachable")
 
 
 def server_env() -> dict[str, str]:
@@ -148,8 +172,13 @@ async def run_agent(
             tools = openai_tools(mcp_tools)
             say("tools offered: " + ", ".join(t.name for t in mcp_tools))
             messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": task}]
+            failure: str | None = None
             for step in range(1, max_steps + 1):
-                message = await asyncio.to_thread(chat, base_url, api_key, model, messages, tools)
+                try:
+                    message = await asyncio.to_thread(chat, base_url, api_key, model, messages, tools)
+                except ModelApiError as e:
+                    failure = str(e)  # leave the MCP session cleanly first, then raise
+                    break
                 calls = message.get("tool_calls") or []
                 messages.append({k: v for k, v in message.items() if v is not None})
                 if not calls:
@@ -173,8 +202,10 @@ async def run_agent(
                         result_text = ("tool error: " if field(result, "is_error", "isError") else "") + body
                     say(f"    result: {result_text}")
                     messages.append({"role": "tool", "tool_call_id": call_id, "content": result_text})
-            say("\nstopped: the step limit was reached before the model finished")
-            return ""
+            if failure is None:
+                say("\nstopped: the step limit was reached before the model finished")
+                return ""
+    raise ModelApiError(failure)
 
 
 def default_task(config_path: Path) -> str:
@@ -201,17 +232,21 @@ def main(argv: list[str] | None = None) -> int:
     task = args.task or default_task(Path(args.config))
 
     lines: list[str] = []
-    final = asyncio.run(
-        run_agent(
-            args.server.split(),
-            os.environ["LLM_BASE_URL"].strip(),
-            os.environ["LLM_API_KEY"].strip(),
-            os.environ["LLM_MODEL"].strip(),
-            task,
-            args.max_steps,
-            log=lines.append,
+    try:
+        final = asyncio.run(
+            run_agent(
+                args.server.split(),
+                os.environ["LLM_BASE_URL"].strip(),
+                os.environ["LLM_API_KEY"].strip(),
+                os.environ["LLM_MODEL"].strip(),
+                task,
+                args.max_steps,
+                log=lines.append,
+            )
         )
-    )
+    except ModelApiError as e:
+        print(f"\nerror: {e}", file=sys.stderr)
+        return 1
     if args.log:
         header = f"# Agent run\n\nModel: `{os.environ['LLM_MODEL'].strip()}` via an OpenAI-compatible API. Tools: the Slowroll MCP server (plan, status, halt; no approve).\n\n```\n"
         Path(args.log).write_text(header + "\n".join(lines) + "\n```\n")

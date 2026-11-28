@@ -232,7 +232,7 @@ claude mcp add --transport stdio slowroll -- /path/to/launcher.sh
 
 where `launcher.sh` exports those variables and ends with `exec /path/to/slowRoll/.venv/bin/slowroll-mcp`, which keeps secrets out of the client's config. Any MCP client that can launch a stdio command works the same way.
 
-What has been tested: the server's tool list and error handling through automated tests, a real handshake with Claude Code's connection check, and a scripted MCP client (`scripts/mcp_demo.py`) that opened a real pull request. It has **not** been driven by an AI agent end to end.
+What has been tested: the server's tool list and error handling through automated tests, a real handshake with Claude Code's connection check, and a scripted MCP client (`scripts/mcp_demo.py`) that opened a real pull request. A live run was done with `openai/gpt-oss-120b` through Groq using `scripts/agent_demo.py`: the model called `rollout_plan`, which opened a real pull request, and `rollout_status`, and a person merged and approved nothing. It was a single run and a model has not exercised `rollout_halt`. Transcript: [docs/agent-run.md](docs/agent-run.md).
 
 `scripts/agent_demo.py` is a small agent loop for doing that with any OpenAI-compatible chat API that supports tool calling, including free tiers and local models, so you do not need a paid coding assistant. Its automated tests run the loop against this repo's real tool schemas and a real stdio MCP server, with a scripted stand-in for the model. See [docs/LOCAL.md](docs/LOCAL.md#8-let-an-ai-model-drive-the-mcp-server-optional).
 

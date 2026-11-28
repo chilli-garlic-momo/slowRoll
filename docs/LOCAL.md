@@ -71,7 +71,16 @@ To try it by hand instead: `slowroll apply rollout.local.yml`, then `slowroll lo
 
 ## 8. Let an AI model drive the MCP server (optional)
 
-`scripts/agent_demo.py` is a small agent loop. It starts `slowroll-mcp`, offers its three tools to a model and runs the calls the model makes. It works with any provider that offers an OpenAI-compatible chat API with tool calling, including free tiers and local models. Check your provider's documentation for the exact base URL and for a model that supports tool calling.
+`scripts/agent_demo.py` is a small agent loop. It starts `slowroll-mcp`, offers its three tools to a model and runs the calls the model makes. It works with any provider that offers an OpenAI-compatible chat API with tool calling, including free tiers and local models. Pick one provider. Free tiers change, so check the current limits on the provider's own page.
+
+| Provider | `LLM_BASE_URL` | `LLM_MODEL` | Get a key at |
+|---|---|---|---|
+| Groq | `https://api.groq.com/openai/v1` | `openai/gpt-oss-120b` (used in Groq's own tool-calling examples) | console.groq.com |
+| Google AI Studio (Gemini) | `https://generativelanguage.googleapis.com/v1beta/openai/` | `gemini-3.8-flash` (named in Google's OpenAI-compatibility examples) | aistudio.google.com |
+| OpenRouter | `https://openrouter.ai/api/v1` | `openrouter/free` (a router that picks a free model with the features you need, tool calling included), or a `:free` model from `openrouter.ai/models?supported_parameters=tools` | openrouter.ai |
+| Ollama (local) | `http://localhost:11434/v1` | a local model that supports tools | none, any text works as the key |
+
+The base URL stops at `/v1` (or `/openai/`). The script adds `/chat/completions` itself, and it also accepts a URL that already ends in it. Never paste an API key into a chat, an issue or a log; if you do, revoke it and make a new one.
 
 ```bash
 export LLM_BASE_URL=<your provider's OpenAI-compatible base URL>   # for example http://localhost:11434/v1 for Ollama
@@ -100,5 +109,7 @@ docker compose down -v             # -v also deletes the Flagsmith database
 | `local_setup.py`: `environment 'Development' not found` | Pass the name of an environment you have: `--environment Production`. |
 | `slowroll doctor` says `FAIL environment default` | The flag is on in the environment. Turn it off in the dashboard, then run `apply`. |
 | The demo page shows `degraded` | The app cannot reach Flagsmith. Check `FLAGSMITH_API_URL` and `FLAGSMITH_ENVIRONMENT_KEY`, which must be the client-side key. |
-| `agent_demo.py` says HTTP 400 or 404 | The base URL or model name is wrong for your provider, or the model does not support tool calling. |
+| `agent_demo.py` says `error: the model API answered HTTP 404` | The base URL or the model name is wrong for your provider. Compare them with the table in step 8. |
+| `agent_demo.py` says HTTP 400 | The model does not support tool calling, or it produced a malformed tool call. The script retries malformed calls a few times; if it keeps failing, try another model. |
+| `rollout_status` says an environment key does not exist | The MCP step used a different config than your local one. Run `ROLLOUT_FILE=rollout.local.yml python scripts/mcp_demo.py ~/slowroll-mcp.sh`, or pass `--config rollout.local.yml` to `agent_demo.py`. |
 | `agent_demo.py` says HTTP 429 | A free tier is rate limiting you. The script retries a few times; wait a minute and run it again. |

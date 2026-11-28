@@ -1,0 +1,373 @@
+From f93925119bb75499a33cd48d06703693d9980a11 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 29 Nov 2026 01:28:49 +0530
+Subject: [PATCH] Make the agent driver forgiving and fix the MCP demo step's
+ config
+
+- agent_demo: accept a base URL that already ends in /chat/completions, retry malformed tool calls
+  (Groq failed_generation) and connection errors, and print a one-line error instead of an ExceptionGroup
+- mcp_demo: plan and check the file named by ROLLOUT_FILE instead of a hard-coded config
+- docs/LOCAL.md: verified provider table and troubleshooting rows
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HgCgRWedsrSoirycQKoKQp
+---
+ docs/LOCAL.md            |  15 +++++-
+ scripts/agent_demo.py    |  85 +++++++++++++++++++++----------
+ scripts/mcp_demo.py      |  23 +++++----
+ tests/test_agent_demo.py | 105 +++++++++++++++++++++++++++++++++++++--
+ 4 files changed, 187 insertions(+), 41 deletions(-)
+
+diff --git a/docs/LOCAL.md b/docs/LOCAL.md
+index b02171d..0d1d81e 100644
+--- a/docs/LOCAL.md
++++ b/docs/LOCAL.md
+@@ -71,7 +71,16 @@ To try it by hand instead: `slowroll apply rollout.local.yml`, then `slowroll lo
+ 
+ ## 8. Let an AI model drive the MCP server (optional)
+ 
+-`scripts/agent_demo.py` is a small agent loop. It starts `slowroll-mcp`, offers its three tools to a model and runs the calls the model makes. It works with any provider that offers an OpenAI-compatible chat API with tool calling, including free tiers and local models. Check your provider's documentation for the exact base URL and for a model that supports tool calling.
++`scripts/agent_demo.py` is a small agent loop. It starts `slowroll-mcp`, offers its three tools to a model and runs the calls the model makes. It works with any provider that offers an OpenAI-compatible chat API with tool calling, including free tiers and local models. Pick one provider. Free tiers change, so check the current limits on the provider's own page.
++
++| Provider | `LLM_BASE_URL` | `LLM_MODEL` | Get a key at |
++|---|---|---|---|
++| Groq | `https://api.groq.com/openai/v1` | `openai/gpt-oss-120b` (used in Groq's own tool-calling examples) | console.groq.com |
++| Google AI Studio (Gemini) | `https://generativelanguage.googleapis.com/v1beta/openai/` | `gemini-3.8-flash` (named in Google's OpenAI-compatibility examples) | aistudio.google.com |
++| OpenRouter | `https://openrouter.ai/api/v1` | `openrouter/free` (a router that picks a free model with the features you need, tool calling included), or a `:free` model from `openrouter.ai/models?supported_parameters=tools` | openrouter.ai |
++| Ollama (local) | `http://localhost:11434/v1` | a local model that supports tools | none, any text works as the key |
++
++The base URL stops at `/v1` (or `/openai/`). The script adds `/chat/completions` itself, and it also accepts a URL that already ends in it. Never paste an API key into a chat, an issue or a log; if you do, revoke it and make a new one.
+ 
+ ```bash
+ export LLM_BASE_URL=<your provider's OpenAI-compatible base URL>   # for example http://localhost:11434/v1 for Ollama
+@@ -100,5 +109,7 @@ docker compose down -v             # -v also deletes the Flagsmith database
+ | `local_setup.py`: `environment 'Development' not found` | Pass the name of an environment you have: `--environment Production`. |
+ | `slowroll doctor` says `FAIL environment default` | The flag is on in the environment. Turn it off in the dashboard, then run `apply`. |
+ | The demo page shows `degraded` | The app cannot reach Flagsmith. Check `FLAGSMITH_API_URL` and `FLAGSMITH_ENVIRONMENT_KEY`, which must be the client-side key. |
+-| `agent_demo.py` says HTTP 400 or 404 | The base URL or model name is wrong for your provider, or the model does not support tool calling. |
++| `agent_demo.py` says `error: the model API answered HTTP 404` | The base URL or the model name is wrong for your provider. Compare them with the table in step 8. |
++| `agent_demo.py` says HTTP 400 | The model does not support tool calling, or it produced a malformed tool call. The script retries malformed calls a few times; if it keeps failing, try another model. |
++| `rollout_status` says an environment key does not exist | The MCP step used a different config than your local one. Run `ROLLOUT_FILE=rollout.local.yml python scripts/mcp_demo.py ~/slowroll-mcp.sh`, or pass `--config rollout.local.yml` to `agent_demo.py`. |
+ | `agent_demo.py` says HTTP 429 | A free tier is rate limiting you. The script retries a few times; wait a minute and run it again. |
+diff --git a/scripts/agent_demo.py b/scripts/agent_demo.py
+index b66af99..c8a330c 100644
+--- a/scripts/agent_demo.py
++++ b/scripts/agent_demo.py
+@@ -81,6 +81,17 @@ def openai_tools(mcp_tools: list[Any]) -> list[dict[str, Any]]:
+     ]
+ 
+ 
++class ModelApiError(Exception):
++    """The model API could not be used. Not SystemExit: that would surface as an ExceptionGroup traceback."""
++
++
++def normalize_base_url(url: str) -> str:
++    """Accept the API base (.../v1) or the full endpoint (.../v1/chat/completions); both are easy to paste."""
++    url = url.strip().rstrip("/")
++    suffix = "/chat/completions"
++    return url[: -len(suffix)] if url.endswith(suffix) else url
++
++
+ def chat(
+     base_url: str,
+     api_key: str,
+@@ -90,15 +101,28 @@ def chat(
+     sleep: Callable[[float], None] = time.sleep,
+     post: Callable[..., Any] = requests.post,
+ ) -> dict[str, Any]:
+-    """One chat-completions call. Free tiers rate-limit hard, so retry 429 and 5xx with a short backoff."""
++    """One chat-completions call.
++
++    Free tiers rate-limit hard and small models sometimes emit a malformed tool call (Groq answers 400 with
++    `failed_generation` and its docs say to retry), so retry those, 5xx and connection errors with a short backoff.
++    """
++    endpoint = normalize_base_url(base_url) + "/chat/completions"
+     for attempt in range(len(RETRY_WAITS) + 1):
+-        resp = post(
+-            base_url.rstrip("/") + "/chat/completions",
+-            headers={"Authorization": f"Bearer {api_key}"},
+-            json={"model": model, "messages": messages, "tools": tools, "temperature": 0},
+-            timeout=120,
+-        )
+-        if resp.status_code in RETRY_STATUSES and attempt < len(RETRY_WAITS):
++        last = attempt == len(RETRY_WAITS)
++        try:
++            resp = post(
++                endpoint,
++                headers={"Authorization": f"Bearer {api_key}"},
++                json={"model": model, "messages": messages, "tools": tools, "temperature": 0},
++                timeout=120,
++            )
++        except requests.RequestException as e:
++            if last:
++                raise ModelApiError(f"could not reach the model API at {endpoint}: {type(e).__name__}") from None
++            sleep(RETRY_WAITS[attempt])
++            continue
++        retryable = resp.status_code in RETRY_STATUSES or (resp.status_code == 400 and "failed_generation" in (resp.text or ""))
++        if retryable and not last:
+             wait = RETRY_WAITS[attempt]
+             retry_after = getattr(resp, "headers", {}).get("Retry-After", "")
+             if str(retry_after).isdigit():
+@@ -106,12 +130,12 @@ def chat(
+             sleep(wait)
+             continue
+         if resp.status_code >= 400:
+-            raise SystemExit(f"the model API answered HTTP {resp.status_code}: {resp.text[:300]}")
++            raise ModelApiError(f"the model API answered HTTP {resp.status_code}: {(resp.text or '')[:300]} (POST {endpoint})")
+         try:
+             return resp.json()["choices"][0]["message"]
+-        except (KeyError, IndexError, ValueError):
+-            raise SystemExit(f"unexpected reply from the model API: {resp.text[:300]}") from None
+-    raise SystemExit("unreachable")
++        except (KeyError, IndexError, ValueError, TypeError):
++            raise ModelApiError(f"unexpected reply from the model API: {(resp.text or '')[:300]}") from None
++    raise ModelApiError("unreachable")
+ 
+ 
+ def server_env() -> dict[str, str]:
+@@ -148,8 +172,13 @@ async def run_agent(
+             tools = openai_tools(mcp_tools)
+             say("tools offered: " + ", ".join(t.name for t in mcp_tools))
+             messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": task}]
++            failure: str | None = None
+             for step in range(1, max_steps + 1):
+-                message = await asyncio.to_thread(chat, base_url, api_key, model, messages, tools)
++                try:
++                    message = await asyncio.to_thread(chat, base_url, api_key, model, messages, tools)
++                except ModelApiError as e:
++                    failure = str(e)  # leave the MCP session cleanly first, then raise
++                    break
+                 calls = message.get("tool_calls") or []
+                 messages.append({k: v for k, v in message.items() if v is not None})
+                 if not calls:
+@@ -173,8 +202,10 @@ async def run_agent(
+                         result_text = ("tool error: " if field(result, "is_error", "isError") else "") + body
+                     say(f"    result: {result_text}")
+                     messages.append({"role": "tool", "tool_call_id": call_id, "content": result_text})
+-            say("\nstopped: the step limit was reached before the model finished")
+-            return ""
++            if failure is None:
++                say("\nstopped: the step limit was reached before the model finished")
++                return ""
++    raise ModelApiError(failure)
+ 
+ 
+ def default_task(config_path: Path) -> str:
+@@ -201,17 +232,21 @@ def main(argv: list[str] | None = None) -> int:
+     task = args.task or default_task(Path(args.config))
+ 
+     lines: list[str] = []
+-    final = asyncio.run(
+-        run_agent(
+-            args.server.split(),
+-            os.environ["LLM_BASE_URL"].strip(),
+-            os.environ["LLM_API_KEY"].strip(),
+-            os.environ["LLM_MODEL"].strip(),
+-            task,
+-            args.max_steps,
+-            log=lines.append,
++    try:
++        final = asyncio.run(
++            run_agent(
++                args.server.split(),
++                os.environ["LLM_BASE_URL"].strip(),
++                os.environ["LLM_API_KEY"].strip(),
++                os.environ["LLM_MODEL"].strip(),
++                task,
++                args.max_steps,
++                log=lines.append,
++            )
+         )
+-    )
++    except ModelApiError as e:
++        print(f"\nerror: {e}", file=sys.stderr)
++        return 1
+     if args.log:
+         header = f"# Agent run\n\nModel: `{os.environ['LLM_MODEL'].strip()}` via an OpenAI-compatible API. Tools: the Slowroll MCP server (plan, status, halt; no approve).\n\n```\n"
+         Path(args.log).write_text(header + "\n".join(lines) + "\n```\n")
+diff --git a/scripts/mcp_demo.py b/scripts/mcp_demo.py
+index 7094668..b3ba8df 100644
+--- a/scripts/mcp_demo.py
++++ b/scripts/mcp_demo.py
+@@ -1,21 +1,22 @@
+ from __future__ import annotations
+ 
+ import json
++import os
+ import subprocess
+ import sys
++from pathlib import Path
+ 
+-CONFIG = {
+-    "flag": "new_checkout",
+-    "project": 1,
+-    "environment": "YY7jkBc7fLLpnqhyfUbwXb",
+-    "steps": [5, 25, 50, 100],
+-    "soak": "10m",
+-    "approval": {"before_step": 50},
+-    "health": {"url": "https://slowroll-demo.vercel.app/api/health"},
+-}
++import yaml
++
++# The rollout to plan and then check. Set ROLLOUT_FILE (scripts/demo.sh passes it through) to use another file,
++# for example the rollout.local.yml that scripts/local_setup.py writes.
++ROLLOUT_FILE = os.environ.get("ROLLOUT_FILE", "rollout.yml")
+ 
+ 
+ def main() -> int:
++    if not Path(ROLLOUT_FILE).is_file():
++        raise SystemExit(f"{ROLLOUT_FILE} not found in {Path.cwd()}; run from the repo root or set ROLLOUT_FILE")
++    config = yaml.safe_load(Path(ROLLOUT_FILE).read_text())
+     command = sys.argv[1:] or ["slowroll-mcp"]
+     proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+     next_id = 0
+@@ -52,8 +53,8 @@ def main() -> int:
+         print("== tools offered by the Slowroll MCP server ==")
+         for tool in call("tools/list")["result"]["tools"]:
+             print(f"{tool['name']}: {(tool.get('description') or '').strip().splitlines()[0]}")
+-        run_tool("rollout_plan", {"config": CONFIG})
+-        run_tool("rollout_status", {"config": "rollout.yml"})
++        run_tool("rollout_plan", {"config": config})
++        run_tool("rollout_status", {"config": ROLLOUT_FILE})
+     finally:
+         proc.kill()
+     return 0
+diff --git a/tests/test_agent_demo.py b/tests/test_agent_demo.py
+index 36c7efe..9d49433 100644
+--- a/tests/test_agent_demo.py
++++ b/tests/test_agent_demo.py
+@@ -3,6 +3,7 @@ from __future__ import annotations
+ import asyncio
+ import importlib.util
+ import json
++import os
+ import sys
+ import threading
+ from http.server import BaseHTTPRequestHandler, HTTPServer
+@@ -152,18 +153,18 @@ def test_chat_retries_rate_limits_and_honours_retry_after():
+ 
+ 
+ def test_chat_gives_up_with_the_status_and_a_snippet_on_a_client_error():
+-    with pytest.raises(SystemExit, match="HTTP 401: bad key"):
++    with pytest.raises(agent_demo.ModelApiError, match="HTTP 401: bad key"):
+         agent_demo.chat("http://x/v1", "k", "m", [], [], sleep=lambda s: None, post=lambda *a, **kw: Reply(401, text="bad key"))
+ 
+ 
+ def test_chat_gives_up_after_the_retry_budget():
+     replies = [Reply(429)] * 4
+-    with pytest.raises(SystemExit, match="HTTP 429"):
++    with pytest.raises(agent_demo.ModelApiError, match="HTTP 429"):
+         agent_demo.chat("http://x/v1", "k", "m", [], [], sleep=lambda s: None, post=lambda *a, **kw: replies.pop(0))
+ 
+ 
+ def test_chat_reports_a_reply_without_choices():
+-    with pytest.raises(SystemExit, match="unexpected reply"):
++    with pytest.raises(agent_demo.ModelApiError, match="unexpected reply"):
+         agent_demo.chat("http://x/v1", "k", "m", [], [], post=lambda *a, **kw: Reply(200, {"oops": 1}, text="{oops}"))
+ 
+ 
+@@ -279,3 +280,101 @@ def test_main_writes_a_transcript(monkeypatch, tmp_path, fake_server, capsys):
+     text = log.read_text()
+     assert "some-model" in text and "agent calls rollout_status" in text and "sk-test" not in text
+     assert "still has to merge the pull request" in capsys.readouterr().out
++
++
++@pytest.mark.parametrize(
++    "given",
++    [
++        "https://api.groq.com/openai/v1",
++        "https://api.groq.com/openai/v1/",
++        "https://api.groq.com/openai/v1/chat/completions",
++        "  https://api.groq.com/openai/v1/chat/completions/  ",
++    ],
++)
++def test_base_url_may_be_the_api_base_or_the_full_endpoint(given):
++    assert agent_demo.normalize_base_url(given) == "https://api.groq.com/openai/v1"
++
++
++def test_chat_never_doubles_the_endpoint_path():
++    seen = []
++
++    def post(url, **kw):
++        seen.append(url)
++        return Reply(200, {"choices": [{"message": {"content": "hi"}}]})
++
++    agent_demo.chat("https://api.groq.com/openai/v1/chat/completions", "k", "m", [], [], post=post)
++    agent_demo.chat("https://api.groq.com/openai/v1", "k", "m", [], [], post=post)
++    assert seen == ["https://api.groq.com/openai/v1/chat/completions"] * 2
++
++
++def test_chat_retries_a_malformed_tool_call_but_not_other_client_errors():
++    replies = [Reply(400, text='{"error":{"code":"tool_use_failed","failed_generation":"<bad>"}}'), Reply(200, {"choices": [{"message": {"content": "ok"}}]})]
++    sleeps = []
++    assert agent_demo.chat("http://x/v1", "k", "m", [], [], sleep=sleeps.append, post=lambda *a, **kw: replies.pop(0)) == {"content": "ok"}
++    assert sleeps == [3]
++    with pytest.raises(agent_demo.ModelApiError, match="HTTP 400: nope"):
++        agent_demo.chat("http://x/v1", "k", "m", [], [], sleep=lambda s: None, post=lambda *a, **kw: Reply(400, text="nope"))
++
++
++def test_chat_retries_connection_errors_then_names_the_endpoint():
++    import requests
++
++    calls = []
++
++    def post(url, **kw):
++        calls.append(url)
++        raise requests.ConnectionError("boom")
++
++    with pytest.raises(agent_demo.ModelApiError, match="could not reach the model API at http://x/v1/chat/completions: ConnectionError"):
++        agent_demo.chat("http://x/v1", "k", "m", [], [], sleep=lambda s: None, post=post)
++    assert len(calls) == 4
++
++
++def test_a_model_api_failure_leaves_the_mcp_session_and_raises_a_clean_error(monkeypatch, fake_server):
++    def broken(*a, **kw):
++        raise agent_demo.ModelApiError("HTTP 404: unknown url")
++
++    monkeypatch.setattr(agent_demo, "chat", broken)
++    llm = FakeLlm([])
++    try:
++        # pytest.raises(ModelApiError) only passes if this is not wrapped in an ExceptionGroup
++        with pytest.raises(agent_demo.ModelApiError, match="HTTP 404: unknown url"):
++            run(fake_server, llm)
++    finally:
++        llm.close()
++
++
++def test_mcp_demo_plans_and_checks_the_rollout_file_it_is_given(tmp_path, fake_server):
++    import subprocess
++
++    (tmp_path / "rollout.local.yml").write_text("flag: local_flag\nenvironment: localkey\n")
++    script = Path(__file__).resolve().parents[1] / "scripts" / "mcp_demo.py"
++    env = {**os.environ, "ROLLOUT_FILE": "rollout.local.yml"}
++    out = subprocess.run([sys.executable, str(script), *fake_server], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
++    assert out.returncode == 0, out.stderr
++    assert "opened pull request for local_flag" in out.stdout
++    assert "status of rollout.local.yml: idle" in out.stdout
++    assert "YY7jkBc7fLLpnqhyfUbwXb" not in out.stdout
++
++
++def test_mcp_demo_names_the_missing_file(tmp_path):
++    import subprocess
++
++    script = Path(__file__).resolve().parents[1] / "scripts" / "mcp_demo.py"
++    out = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env={**os.environ, "ROLLOUT_FILE": "nope.yml"}, capture_output=True, text=True, timeout=60)
++    assert out.returncode != 0 and "nope.yml not found" in out.stderr
++
++
++def test_main_prints_a_one_line_error_and_exits_1_when_the_model_api_fails(monkeypatch, tmp_path, capsys):
++    async def failing(*a, **kw):
++        raise agent_demo.ModelApiError("HTTP 404: unknown url")
++
++    cfg = tmp_path / "rollout.local.yml"
++    cfg.write_text("flag: new_checkout\n")
++    monkeypatch.setattr(agent_demo, "run_agent", failing)
++    monkeypatch.setenv("LLM_BASE_URL", "http://x/v1")
++    monkeypatch.setenv("LLM_API_KEY", "sk-test")
++    monkeypatch.setenv("LLM_MODEL", "m")
++    assert agent_demo.main(["--config", str(cfg)]) == 1
++    captured = capsys.readouterr()
++    assert "error: HTTP 404: unknown url" in captured.err and "Traceback" not in captured.err
+-- 
+2.43.0
+

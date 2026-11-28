@@ -1,21 +1,22 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
+from pathlib import Path
 
-CONFIG = {
-    "flag": "new_checkout",
-    "project": 1,
-    "environment": "YY7jkBc7fLLpnqhyfUbwXb",
-    "steps": [5, 25, 50, 100],
-    "soak": "10m",
-    "approval": {"before_step": 50},
-    "health": {"url": "https://slowroll-demo.vercel.app/api/health"},
-}
+import yaml
+
+# The rollout to plan and then check. Set ROLLOUT_FILE (scripts/demo.sh passes it through) to use another file,
+# for example the rollout.local.yml that scripts/local_setup.py writes.
+ROLLOUT_FILE = os.environ.get("ROLLOUT_FILE", "rollout.yml")
 
 
 def main() -> int:
+    if not Path(ROLLOUT_FILE).is_file():
+        raise SystemExit(f"{ROLLOUT_FILE} not found in {Path.cwd()}; run from the repo root or set ROLLOUT_FILE")
+    config = yaml.safe_load(Path(ROLLOUT_FILE).read_text())
     command = sys.argv[1:] or ["slowroll-mcp"]
     proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     next_id = 0
@@ -52,8 +53,8 @@ def main() -> int:
         print("== tools offered by the Slowroll MCP server ==")
         for tool in call("tools/list")["result"]["tools"]:
             print(f"{tool['name']}: {(tool.get('description') or '').strip().splitlines()[0]}")
-        run_tool("rollout_plan", {"config": CONFIG})
-        run_tool("rollout_status", {"config": "rollout.yml"})
+        run_tool("rollout_plan", {"config": config})
+        run_tool("rollout_status", {"config": ROLLOUT_FILE})
     finally:
         proc.kill()
     return 0
