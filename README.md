@@ -2,7 +2,7 @@
 
 > **Judges: start with [docs/JUDGES.md](docs/JUDGES.md).** Video, a real audit trail and the agent transcript are all one click away; nothing needs to be installed.
 >
-> [Demo video (under 3 minutes)](<VIDEO_URL>) · [A real rollout's audit trail](<ISSUE_URL>) · [Agent transcript](docs/agent-run.md) · [Run it locally](docs/LOCAL.md)
+> [Demo video (under 3 minutes)](https://youtu.be/fvUO4zq9TWQ) · [A real rollout's audit trail](<ISSUE_URL>) · [Agent transcript](docs/agent-run.md) · [Run it locally](docs/LOCAL.md)
 
 Health-gated progressive rollout for self-hosted, open-source [Flagsmith](https://flagsmith.com).
 

@@ -4,7 +4,7 @@ You do not need Docker, a Flagsmith account or a token for steps 1 to 4. Step 5 
 
 | # | What to do | What you will see | Time |
 |---|---|---|---|
-| 1 | Watch the demo video: <VIDEO_URL> | A real rollout on self-hosted Flagsmith: ramp, approval gate, automatic revert, and an AI agent proposing a rollout through MCP | under 3 min |
+| 1 | Watch the demo video: https://youtu.be/fvUO4zq9TWQ | A real rollout on self-hosted Flagsmith: ramp, approval gate, automatic revert, and an AI agent proposing a rollout through MCP | under 3 min |
 | 2 | Open the rollout issue: <ISSUE_URL> | The audit trail Slowroll wrote: a live status comment and one timestamped comment per action | 1 min |
 | 3 | Open the pull request an agent proposed: [`docs/agent-run.md`](agent-run.md) | The full transcript of `openai/gpt-oss-120b` calling `rollout_plan` and `rollout_status` through the MCP server | 2 min |
 | 4 | Check the tests: the Actions tab on this repo | CI runs 190 tests on every push, including the MCP server | 1 min |
