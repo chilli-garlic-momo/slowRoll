@@ -1,5 +1,9 @@
 # Slowroll
 
+> **Judges: start with [docs/JUDGES.md](docs/JUDGES.md).** Video, a real audit trail and the agent transcript are all one click away; nothing needs to be installed.
+>
+> [Demo video (under 3 minutes)](<VIDEO_URL>) · [A real rollout's audit trail](<ISSUE_URL>) · [Agent transcript](docs/agent-run.md) · [Run it locally](docs/LOCAL.md)
+
 Health-gated progressive rollout for self-hosted, open-source [Flagsmith](https://flagsmith.com).
 
 Slowroll ramps a feature flag through a percentage segment step by step, checks a health URL between steps, reverts automatically on bad health, pauses for a human approval before a chosen step, and keeps its status and audit trail in one GitHub issue. There is one config file and no server to run.

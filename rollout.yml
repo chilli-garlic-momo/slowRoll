@@ -2,7 +2,7 @@ flag: new_checkout
 project: 1
 environment: YY7jkBc7fLLpnqhyfUbwXb
 steps: [5, 25, 50, 100]
-soak: 10m
+soak: 20s
 approval:
   before_step: 50
 health:
