@@ -52,6 +52,9 @@ class GitHub:
         comments = self.request("GET", f"/issues/{number}/comments?per_page=1")
         return comments[0] if comments else None
 
+    def comments(self, number: int) -> list[dict[str, Any]]:
+        return self.request("GET", f"/issues/{number}/comments?per_page=100") or []
+
     def add_comment(self, number: int, body: str) -> dict[str, Any]:
         return self.request("POST", f"/issues/{number}/comments", {"body": body})
 

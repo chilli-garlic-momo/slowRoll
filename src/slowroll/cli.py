@@ -28,6 +28,10 @@ def build_parser() -> argparse.ArgumentParser:
     cmd("status", "print state and current percent")
     cmd("halt", "turn the override off and mark halted").add_argument("--reason")
     cmd("reset", "override off, segment back to first step, state idle")
+    d = cmd("dashboard", "read-only live status page")
+    d.add_argument("--port", type=int, default=8090)
+    d.add_argument("--host", default="127.0.0.1")
+    d.add_argument("--refresh", type=float, default=10.0, help="seconds between upstream refreshes")
     return p
 
 
@@ -82,10 +86,13 @@ def main(argv: list[str] | None = None) -> int:
         fs = client_from_env()
         if args.command == "doctor":
             return doctor(cfg, fs)
-        if args.command in ("apply", "plan", "status", "halt", "reset", "tick", "loop"):
+        if args.command in ("apply", "plan", "status", "halt", "reset", "tick", "loop", "dashboard"):
             gh = github_from_env(cfg)
             if args.command in ("apply", "plan"):
                 return apply(cfg, fs, gh, now, dry_run=args.command == "plan" or args.dry_run)
+            if args.command == "dashboard":
+                from .dashboard import serve
+                return serve(cfg, fs, gh, fetch_health, args.host, args.port, max(args.refresh, 2.0))
             if args.command == "status":
                 return status(cfg, fs, gh)
             if args.command == "halt":
