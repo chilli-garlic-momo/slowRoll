@@ -131,7 +131,7 @@ def test_cache_limits_upstream_calls_and_survives_errors():
     assert c.get()["n"] == 1 and c.get()["n"] == 1 and len(calls) == 1
     t[0] = 11
     out = c.get()
-    assert out["n"] == 1 and out["errors"] == ["refresh failed: RuntimeError"]
+    assert out["n"] == 1 and out["errors"] == ["refresh failed: RuntimeError: x"]
 
 
 def serve_once(cache):
@@ -160,3 +160,16 @@ def test_http_routes_and_read_only():
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_snapshot_reports_network_errors_without_crashing():
+    import requests
+
+    fs, gh = rich()
+
+    def down(*a, **k):
+        raise requests.ConnectionError("boom")
+
+    gh.find_issue = down
+    snap = snapshot(CFG, fs, gh, lambda u: Health(True), NOW)
+    assert any("ConnectionError: boom" in e for e in snap["errors"])
